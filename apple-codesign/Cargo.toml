@@ -65,7 +65,7 @@ serde_json = "1.0.133"
 serde_yaml = "0.9.34"
 signature = { version = "2.2.0", features = ["std"] }
 simple-file-manifest = "0.11.0"
-spake2 = "0.4.0"
+spake2 = { version = "0.5.0-pre.0", features = ["getrandom"] }
 spki = { version = "0.7.3", features = ["pem"] }
 subtle = "2.6.1"
 tempfile = "3.14.0"
