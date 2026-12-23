@@ -11,9 +11,8 @@ use {
         error::Error,
         format::{
             BomBlock, BomBlockBomInfo, BomBlockFile, BomBlockPathInfoIndex, BomBlockPathRecord,
-            BomBlockPathRecordPointer, BomBlockPaths, BomBlockTree, BomBlockTreePointer,
-            BomBlockVIndex, BomBlocksEntry, BomBlocksIndex, BomHeader, BomInfoEntry, BomPathsEntry,
-            BomVar, BomVarsIndex,
+            BomBlockPaths, BomBlockTree, BomBlockVIndex, BomBlocksEntry, BomBlocksIndex, BomHeader,
+            BomInfoEntry, BomPathsEntry, BomVar, BomVarsIndex,
         },
         path::{BomPath, BomPathType},
     },
@@ -377,29 +376,20 @@ impl BomBuilder {
             version: 1,
             // 1 extra record for the null path.
             number_of_paths: records.len() as u32 + 1,
-            number_of_info_entries: 3,
-            entries: vec![
-                // We aren't sure what these values mean. But these are the values
-                // written by Apple tooling.
-                BomInfoEntry {
-                    a: 0,
-                    b: 0,
-                    c: 8546296,
-                    d: 0,
-                },
-                BomInfoEntry {
-                    a: 16777223,
-                    b: 0,
-                    c: 37959280,
-                    d: 0,
-                },
-                BomInfoEntry {
-                    a: 16777228,
-                    b: 0,
-                    c: 25620800,
-                    d: 0,
-                },
-            ],
+            // mkbom writes one entry, with the total size of the files.
+            number_of_info_entries: 1,
+            entries: vec![BomInfoEntry {
+                a: 0,
+                b: 0,
+                c: u32::try_from(
+                    self.paths
+                        .values()
+                        .map(|path| path.size() as u64)
+                        .sum::<u64>(),
+                )
+                .unwrap_or(u32::MAX),
+                d: 0,
+            }],
         }));
 
         let mut vars_index = BomVarsIndex {
@@ -432,40 +422,6 @@ impl BomBuilder {
                 block_index: path_info_index,
                 file_index,
             });
-        }
-
-        // There are additional Tree, Paths, PathRecordPointer, and TreePointer
-        // blocks for each tracked path. Why these exist, we're not sure. But we
-        // provide them for parity with Apple tooling.
-        let path_record_indices = blocks
-            .iter()
-            .enumerate()
-            .filter_map(|(i, block)| {
-                if matches!(block, BomBlock::PathRecord(_)) {
-                    Some(i as u32)
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
-
-        for block_path_record_index in path_record_indices {
-            let block_tree_index = blocks.len() as u32;
-            blocks.push(BomBlock::Tree(BomBlockTree {
-                block_paths_index: blocks.len() as u32 + 1,
-                block_size: 64,
-                ..Default::default()
-            }));
-            blocks.push(BomBlock::Paths(BomBlockPaths {
-                is_path_info: 1,
-                ..Default::default()
-            }));
-            blocks.push(BomBlock::PathRecordPointer(BomBlockPathRecordPointer {
-                block_path_record_index,
-            }));
-            blocks.push(BomBlock::TreePointer(BomBlockTreePointer {
-                block_tree_index,
-            }));
         }
 
         // The Paths variable points to a Tree + Paths.
@@ -515,13 +471,19 @@ impl BomBuilder {
         // Like Apple's tooling, a tree whose paths fit in one block has that block as its root.
         // Otherwise the root is a pointer to the first block, and the blocks are linked.
         if paths_blocks.len() > 1 {
+            // The root holds an entry per leaf: the leaf's block, keyed by its last path.
+            let first_leaf_index = blocks.len() as u32 + 1;
             blocks.push(BomBlock::Paths(BomBlockPaths {
                 is_path_info: 0,
-                count: 1,
-                paths: vec![BomPathsEntry {
-                    block_index: blocks.len() as u32 + 1,
-                    file_index: paths_blocks[0].paths[0].file_index,
-                }],
+                count: paths_blocks.len() as u16,
+                paths: paths_blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, leaf)| BomPathsEntry {
+                        block_index: first_leaf_index + i as u32,
+                        file_index: leaf.paths.last().expect("leaves are not empty").file_index,
+                    })
+                    .collect(),
                 ..Default::default()
             }));
         }
@@ -570,7 +532,8 @@ impl BomBuilder {
             .push(BomVar::new(blocks.len() as u32 - 1, "VIndex")?);
         blocks.push(BomBlock::Tree(BomBlockTree {
             block_paths_index: blocks.len() as u32 + 1,
-            block_size: PATHS_BLOCK_SIZE,
+            // Apple's VIndex tree has 128-byte pages
+            block_size: 128,
             ..Default::default()
         }));
         blocks.push(BomBlock::Paths(BomBlockPaths {
@@ -606,9 +569,40 @@ impl BomBuilder {
         let mut blocks_index = BomBlocksIndex::default();
         let mut blocks_writer = Cursor::new(Vec::<u8>::new());
 
+        // Readers load a tree's pages at the tree's block size, so Apple's tooling stores every
+        // Paths block of a tree at that size. Shorter blocks make Apple's BOM library fail with
+        // "buffer overflow".
+        let mut page_sizes = HashMap::new();
         for block in &blocks {
+            if let BomBlock::Tree(tree) = block {
+                let mut index = tree.block_paths_index as usize;
+                while let Some(BomBlock::Paths(paths)) = blocks.get(index) {
+                    page_sizes.insert(index, tree.block_size as u64);
+                    // Pointer pages lead to their leaves, and leaves to the next one.
+                    index = if paths.is_path_info == 0 {
+                        match paths.paths.first() {
+                            Some(entry) => entry.block_index as usize,
+                            None => break,
+                        }
+                    } else if paths.next_paths_block_index != 0 {
+                        paths.next_paths_block_index as usize
+                    } else {
+                        break;
+                    };
+                }
+            }
+        }
+
+        for (index, block) in blocks.iter().enumerate() {
             let start_offset = blocks_writer.position();
             block.write(&mut blocks_writer)?;
+            if let Some(page_size) = page_sizes.get(&index) {
+                let written = blocks_writer.position() - start_offset;
+                if written > *page_size {
+                    return Err(Error::BadIndex);
+                }
+                blocks_writer.write_all(&vec![0; (page_size - written) as usize])?;
+            }
             let end_offset = blocks_writer.position();
 
             blocks_index.count += 1;
@@ -620,7 +614,11 @@ impl BomBuilder {
 
         let blocks_data = blocks_writer.into_inner();
         let vars_index_data = vars_index.to_vec()?;
-        let blocks_index_data = blocks_index.to_vec()?;
+        let mut blocks_index_data = blocks_index.to_vec()?;
+        // The blocks index is followed by a free list, which Apple's BOM library reads. Like
+        // bomutils, write two empty entries.
+        blocks_index_data.extend(2u32.to_be_bytes());
+        blocks_index_data.extend([0; 16]);
 
         // The vars index is small. We can put it after the header.
         const VARS_INDEX_OFFSET: u32 = 128;
@@ -747,6 +745,36 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn paths_pages_have_the_tree_block_size() {
+        let mut builder = BomBuilder::default();
+        builder.add_file_from_data("a/b", b"x").unwrap();
+        let data = builder.build_bom().unwrap();
+        let bom = ParsedBom::parse(&data).unwrap();
+        for name in ["Paths", "HLIndex", "Size64"] {
+            let tree = bom
+                .block_as_tree(bom.find_variable(name).unwrap().block_index as _)
+                .unwrap();
+            let page = bom.block_data(tree.block_paths_index as _).unwrap();
+            assert_eq!(page.len(), 4096, "{name}");
+        }
+    }
+
+    #[test]
+    fn file_records_have_apples_length() {
+        let mut builder = BomBuilder::default();
+        builder.add_file_from_data("a", b"x").unwrap();
+        let data = builder.build_bom().unwrap();
+        let bom = ParsedBom::parse(&data).unwrap();
+        let lengths = (0..bom.blocks.count as usize)
+            .filter_map(|i| {
+                let block = bom.block_data(i).ok()?;
+                (block.len() > 4 && block[0] == 1 && block[1] == 1).then_some(block.len())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(lengths, [35]);
     }
 
     #[test]

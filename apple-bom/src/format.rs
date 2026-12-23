@@ -740,6 +740,10 @@ impl<'a> BomBlockPathRecord<'a> {
         if let Some(link_name) = &self.link_name {
             writer.write_all(link_name.to_bytes_with_nul())?;
         }
+        // Apple's tooling writes 4 more bytes for regular files.
+        if self.path_type == u8::from(BomPathType::File) {
+            writer.write_all(&[0; 4])?;
+        }
 
         Ok(())
     }
