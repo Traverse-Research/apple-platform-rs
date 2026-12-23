@@ -293,13 +293,14 @@ impl BomVar {
     pub fn new(block_index: u32, name: impl ToString) -> Result<Self, Error> {
         let name = name.to_string();
 
-        if name.as_bytes().len() > 254 {
+        // As in Apple's BOMs, the length excludes any terminator, and none is written.
+        if name.as_bytes().len() > 255 {
             return Err(Error::BadVariableString);
         }
 
         Ok(Self {
             block_index,
-            name_length: name.as_bytes().len() as u8 + 1,
+            name_length: name.as_bytes().len() as u8,
             name,
         })
     }
@@ -309,7 +310,6 @@ impl BomVar {
         writer.iowrite_with(self.block_index, scroll::BE)?;
         writer.iowrite_with(self.name_length, scroll::BE)?;
         writer.write_all(self.name.as_bytes())?;
-        writer.write_all(b"\0")?;
 
         Ok(())
     }

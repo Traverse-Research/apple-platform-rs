@@ -19,7 +19,9 @@ use {
     },
     chrono::{DateTime, Utc},
     scroll::IOwrite,
-    simple_file_manifest::{S_IFDIR, S_IRGRP, S_IROTH, S_IRUSR, S_IWUSR, S_IXGRP, S_IXUSR},
+    simple_file_manifest::{
+        S_IFDIR, S_IFREG, S_IRGRP, S_IROTH, S_IRUSR, S_IWUSR, S_IXGRP, S_IXOTH, S_IXUSR,
+    },
     std::{
         borrow::Cow,
         collections::{BTreeMap, HashMap},
@@ -29,8 +31,58 @@ use {
     },
 };
 
+/// The POSIX `cksum` CRC, which BOMs store as a file's checksum: CRC-32 (polynomial 0x04C11DB7,
+/// not reflected) over the data followed by its length, inverted. Not zlib's CRC-32.
+#[derive(Default)]
+struct Cksum {
+    crc: u32,
+    length: u64,
+}
+
+impl Cksum {
+    const TABLE: [u32; 256] = {
+        let mut table = [0u32; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut crc = (i as u32) << 24;
+            let mut bit = 0;
+            while bit < 8 {
+                crc = if crc & 0x8000_0000 != 0 {
+                    (crc << 1) ^ 0x04C1_1DB7
+                } else {
+                    crc << 1
+                };
+                bit += 1;
+            }
+            table[i] = crc;
+            i += 1;
+        }
+        table
+    };
+
+    fn push(&mut self, byte: u8) {
+        self.crc = (self.crc << 8) ^ Self::TABLE[(((self.crc >> 24) as u8) ^ byte) as usize];
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        for &byte in data {
+            self.push(byte);
+        }
+        self.length += data.len() as u64;
+    }
+
+    fn finalize(mut self) -> u32 {
+        let mut length = self.length;
+        while length != 0 {
+            self.push(length as u8);
+            length >>= 8;
+        }
+        !self.crc
+    }
+}
+
 fn crc32_path(path: &Path) -> std::io::Result<(u32, usize)> {
-    let mut h = crc32fast::Hasher::new();
+    let mut h = Cksum::default();
 
     let mut fh = std::fs::File::open(path)?;
     let mut buffer = [0u8; 32768];
@@ -49,7 +101,7 @@ fn crc32_path(path: &Path) -> std::io::Result<(u32, usize)> {
 }
 
 fn crc32_data(data: &[u8]) -> u32 {
-    let mut h = crc32fast::Hasher::new();
+    let mut h = Cksum::default();
     h.update(data);
     h.finalize()
 }
@@ -92,7 +144,7 @@ impl Default for BomBuilder {
             default_uid: 0,
             default_gid: 0,
             // -rw-r--r--
-            default_mode_file: (S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH) as u16,
+            default_mode_file: (S_IFREG | S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH) as u16,
             // drwxr-xr-x
             default_mode_dir: (S_IFDIR
                 | S_IRUSR
@@ -101,7 +153,7 @@ impl Default for BomBuilder {
                 | S_IRGRP
                 | S_IXGRP
                 | S_IROTH
-                | S_IXGRP) as u16,
+                | S_IXOTH) as u16,
         }
     }
 }
@@ -207,11 +259,11 @@ impl BomBuilder {
         let path_record = BomBlockPathRecord {
             path_type: BomPathType::Directory.into(),
             a: 1,
-            architecture: 1,
-            mode: 0,
-            user: 0,
-            group: 0,
-            mtime: 0,
+            architecture: 15,
+            mode: self.default_mode_dir,
+            user: self.default_uid,
+            group: self.default_gid,
+            mtime: self.default_mtime.timestamp() as u32,
             size: 0,
             b: 1,
             checksum_or_type: 0,
@@ -220,7 +272,7 @@ impl BomBuilder {
         };
         let file = BomBlockFile {
             parent_path_id: 0,
-            name: Cow::from(CString::new(b".\0".to_vec()).expect("string is null terminated")),
+            name: Cow::from(CString::new(".").expect("string has no NUL")),
         };
 
         records.push((1u32, path_record, file));
@@ -261,11 +313,9 @@ impl BomBuilder {
                     link_name: None,
                 };
 
-                let mut path_cstring = Vec::<u8>::with_capacity(path.as_bytes().len());
-                path_cstring.extend(path.as_bytes());
-                path_cstring.push(0);
-                let path_cstring =
-                    CString::new(path_cstring).expect("C string should be well formed");
+                // BOMs store the leaf name; readers join it to the names of its parents.
+                let path_cstring = CString::new(parent_parts[i - 1])
+                    .map_err(|_| Error::BadPath(path.clone(), "path cannot contain NUL"))?;
 
                 let file = BomBlockFile {
                     parent_path_id,
@@ -284,10 +334,8 @@ impl BomBuilder {
                 .expect("parent path should be present");
             let path_id = path_to_path_id.len() as u32 + 1;
 
-            let mut path_cstring = Vec::<u8>::with_capacity(path.as_bytes().len() + 1);
-            path_cstring.extend(path.as_bytes());
-            path_cstring.push(0);
-            let path_cstring = CString::new(path_cstring).expect("should be valid C string");
+            let path_cstring = CString::new(*path_parts.last().expect("split yields a part"))
+                .map_err(|_| Error::BadPath(path.clone(), "path cannot contain NUL"))?;
 
             let path_record = BomBlockPathRecord {
                 path_type: entry.path_type().into(),
@@ -356,13 +404,18 @@ impl BomBuilder {
 
         let mut vars_index = BomVarsIndex {
             count: 1,
-            vars: vec![BomVar::new(blocks.len() as _, "BomInfo")?],
+            vars: vec![BomVar::new(blocks.len() as u32 - 1, "BomInfo")?],
         };
 
         // If we wanted to adhere to the order in Apple's tooling, we would emit
         // data structures referred to by the BOM variables next. But since
         // order doesn't appear to matter, we take the simpler approach and emit
         // them last, after all paths entries.
+
+        // The Paths tree is keyed by parent path ID, then name, as in Apple's BOMs.
+        records.sort_by(|(_, _, a), (_, _, b)| {
+            (a.parent_path_id, a.name.to_bytes()).cmp(&(b.parent_path_id, b.name.to_bytes()))
+        });
 
         for (path_id, path_record, file) in records {
             let path_record_index = blocks.len() as u32;
@@ -431,7 +484,7 @@ impl BomBuilder {
         vars_index.count += 1;
         vars_index
             .vars
-            .push(BomVar::new(blocks.len() as _, "Paths")?);
+            .push(BomVar::new(blocks.len() as u32 - 1, "Paths")?);
 
         // Determine final set of Paths blocks holding meaningful records.
         let mut paths_blocks = vec![];
@@ -459,20 +512,19 @@ impl BomBuilder {
             paths_blocks.push(paths_block);
         }
 
-        // 1st Paths block is a pointer to meaningful one.
-        blocks.push(BomBlock::Paths(BomBlockPaths {
-            is_path_info: 0,
-            count: 1,
-            paths: vec![BomPathsEntry {
-                block_index: blocks.len() as u32 + 1,
-                file_index: if let Some(entry) = paths_blocks[0].paths.get(0) {
-                    entry.file_index
-                } else {
-                    0
-                },
-            }],
-            ..Default::default()
-        }));
+        // Like Apple's tooling, a tree whose paths fit in one block has that block as its root.
+        // Otherwise the root is a pointer to the first block, and the blocks are linked.
+        if paths_blocks.len() > 1 {
+            blocks.push(BomBlock::Paths(BomBlockPaths {
+                is_path_info: 0,
+                count: 1,
+                paths: vec![BomPathsEntry {
+                    block_index: blocks.len() as u32 + 1,
+                    file_index: paths_blocks[0].paths[0].file_index,
+                }],
+                ..Default::default()
+            }));
+        }
 
         for (i, paths) in paths_blocks.iter().enumerate() {
             blocks.push(BomBlock::Paths(BomBlockPaths {
@@ -481,9 +533,9 @@ impl BomBuilder {
                 next_paths_block_index: if i == paths_blocks.len() - 1 {
                     0
                 } else {
-                    blocks.len() as u32 + 2
+                    blocks.len() as u32 + 1
                 },
-                previous_paths_block_index: if i == 0 { 0 } else { blocks.len() as u32 },
+                previous_paths_block_index: if i == 0 { 0 } else { blocks.len() as u32 - 1 },
                 paths: paths.paths.clone(),
             }));
         }
@@ -499,7 +551,7 @@ impl BomBuilder {
         vars_index.count += 1;
         vars_index
             .vars
-            .push(BomVar::new(blocks.len() as _, "HLIndex")?);
+            .push(BomVar::new(blocks.len() as u32 - 1, "HLIndex")?);
         blocks.push(BomBlock::Paths(BomBlockPaths {
             is_path_info: 1,
             ..Default::default()
@@ -515,7 +567,7 @@ impl BomBuilder {
         vars_index.count += 1;
         vars_index
             .vars
-            .push(BomVar::new(blocks.len() as _, "VIndex")?);
+            .push(BomVar::new(blocks.len() as u32 - 1, "VIndex")?);
         blocks.push(BomBlock::Tree(BomBlockTree {
             block_paths_index: blocks.len() as u32 + 1,
             block_size: PATHS_BLOCK_SIZE,
@@ -535,7 +587,7 @@ impl BomBuilder {
         vars_index.count += 1;
         vars_index
             .vars
-            .push(BomVar::new(blocks.len() as _, "Size64")?);
+            .push(BomVar::new(blocks.len() as u32 - 1, "Size64")?);
         blocks.push(BomBlock::Paths(BomBlockPaths {
             is_path_info: 1,
             ..Default::default()
@@ -615,5 +667,94 @@ impl BomBuilder {
         writer.write_all(&blocks_index_data)?;
 
         Ok(writer.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {super::*, crate::ParsedBom};
+
+    #[test]
+    fn cksum_matches_posix_cksum() {
+        // `printf '' | cksum` and `printf 'hello\n' | cksum`
+        assert_eq!(crc32_data(b""), 4294967295);
+        assert_eq!(crc32_data(b"hello\n"), 3015617425);
+    }
+
+    fn build(count: usize) -> Vec<BomPath> {
+        let mut builder = BomBuilder::default();
+        for i in 0..count {
+            builder
+                .add_file_from_data(format!("App.app/Contents/Resources/f{i:04}"), b"hello\n")
+                .unwrap();
+        }
+        builder
+            .add_file_from_data("App.app/Contents/MacOS/App", b"")
+            .unwrap()
+            .set_file_mode(0o100755);
+        let data = builder.build_bom().unwrap();
+        ParsedBom::parse(&data).unwrap().paths().unwrap()
+    }
+
+    #[test]
+    fn built_paths_read_back() {
+        let paths = build(3);
+        let summary = paths
+            .iter()
+            .map(|path| (path.path(), path.symbolic_mode(), path.size(), path.crc32()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            summary,
+            [
+                (".", "drwxr-xr-x".to_string(), 0, None),
+                ("./App.app", "drwxr-xr-x".to_string(), 0, None),
+                ("./App.app/Contents", "drwxr-xr-x".to_string(), 0, None),
+                (
+                    "./App.app/Contents/MacOS",
+                    "drwxr-xr-x".to_string(),
+                    0,
+                    None
+                ),
+                (
+                    "./App.app/Contents/Resources",
+                    "drwxr-xr-x".to_string(),
+                    0,
+                    None
+                ),
+                (
+                    "./App.app/Contents/MacOS/App",
+                    "-rwxr-xr-x".to_string(),
+                    0,
+                    Some(4294967295)
+                ),
+                (
+                    "./App.app/Contents/Resources/f0000",
+                    "-rw-r--r--".to_string(),
+                    6,
+                    Some(3015617425)
+                ),
+                (
+                    "./App.app/Contents/Resources/f0001",
+                    "-rw-r--r--".to_string(),
+                    6,
+                    Some(3015617425)
+                ),
+                (
+                    "./App.app/Contents/Resources/f0002",
+                    "-rw-r--r--".to_string(),
+                    6,
+                    Some(3015617425)
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn paths_beyond_one_block_read_back() {
+        let paths = build(1500);
+        assert_eq!(paths.len(), 1500 + 6);
+        assert!(paths
+            .iter()
+            .any(|path| path.path() == "./App.app/Contents/Resources/f1499"));
     }
 }
